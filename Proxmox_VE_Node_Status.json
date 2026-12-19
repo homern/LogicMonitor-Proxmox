@@ -1,0 +1,545 @@
+{
+  "name": "Proxmox_VE_Node_Status",
+  "displayedAs": "Proxmox VE Node Status",
+  "description": "Monitors Proxmox VE hypervisor node CPU, IOwait, Load, Memory, Swap, RootFS, KSM, Uptime, and Subscription.",
+  "searchKeywords": "proxmox,virtualization,groovy",
+  "group": "Proxmox VE",
+  "appliesTo": "proxmox.api.token.id && (auto.proxmox.node.name || proxmox.node)",
+  "type": 0,
+  "dataSourceType": 1,
+  "technicalNotes": "",
+  "multiInstance": false,
+  "useWildValueAsUniqueIdentifier": false,
+  "collectionMethod": "script",
+  "collectionInterval": "1m",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_Node_Status.groovy (DataSource - Single Instance)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"proxmox.node.name is not set\")\n\n    def status = client.get(\"/nodes/${node}/status\", false)\n    def sub = client.get(\"/nodes/${node}/subscription\", true)\n\n    double cpuUsagePercent = ((status.cpu ?: 0.0) as double) * 100.0\n    double cpuWaitPercent = ((status.wait ?: 0.0) as double) * 100.0\n    def loadAvg = status.loadavg ?: [0, 0, 0]\n    double loadAvg1 = (loadAvg.size() > 0 ? loadAvg[0] : 0) as double\n    double loadAvg5 = (loadAvg.size() > 1 ? loadAvg[1] : 0) as double\n    double loadAvg15 = (loadAvg.size() > 2 ? loadAvg[2] : 0) as double\n\n    int cpuCores = (status.cpuinfo?.cpus ?: 0) as int\n    int cpuSockets = (status.cpuinfo?.sockets ?: 0) as int\n\n    long memTotal = (status.memory?.total ?: 0) as long\n    long memUsed = (status.memory?.used ?: 0) as long\n    long memFree = (status.memory?.free ?: 0) as long\n    double memUsagePercent = memTotal > 0 ? (memUsed * 100.0 / memTotal) : 0.0\n\n    long swapTotal = (status.swap?.total ?: 0) as long\n    long swapUsed = (status.swap?.used ?: 0) as long\n    double swapUsagePercent = swapTotal > 0 ? (swapUsed * 100.0 / swapTotal) : 0.0\n\n    long rootTotal = (status.rootfs?.total ?: 0) as long\n    long rootUsed = (status.rootfs?.used ?: 0) as long\n    double rootUsagePercent = rootTotal > 0 ? (rootUsed * 100.0 / rootTotal) : 0.0\n\n    long ksmShared = (status.ksm?.shared ?: 0) as long\n    long uptime = (status.uptime ?: 0) as long\n\n    int subActive = (sub?.status?.toString()?.toLowerCase() == \"active\") ? 1 : 0\n\n    println \"cpuUsagePercent=${String.format('%.2f', cpuUsagePercent)}\"\n    println \"cpuWaitPercent=${String.format('%.2f', cpuWaitPercent)}\"\n    println \"loadAvg1=${String.format('%.2f', loadAvg1)}\"\n    println \"loadAvg5=${String.format('%.2f', loadAvg5)}\"\n    println \"loadAvg15=${String.format('%.2f', loadAvg15)}\"\n    println \"cpuCores=${cpuCores}\"\n    println \"cpuSockets=${cpuSockets}\"\n    println \"memTotalBytes=${memTotal}\"\n    println \"memUsedBytes=${memUsed}\"\n    println \"memFreeBytes=${memFree}\"\n    println \"memUsagePercent=${String.format('%.2f', memUsagePercent)}\"\n    println \"swapTotalBytes=${swapTotal}\"\n    println \"swapUsedBytes=${swapUsed}\"\n    println \"swapUsagePercent=${String.format('%.2f', swapUsagePercent)}\"\n    println \"rootfsTotalBytes=${rootTotal}\"\n    println \"rootfsUsedBytes=${rootUsed}\"\n    println \"rootfsUsagePercent=${String.format('%.2f', rootUsagePercent)}\"\n    println \"ksmSharedBytes=${ksmShared}\"\n    println \"uptimeSeconds=${uptime}\"\n    println \"subscriptionActive=${subActive}\"\n\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_Node_Status error: ${e.message}\")\n    return 1\n}\n"
+  },
+  "datapoints": [
+    {
+      "name": "cpuUsagePercent",
+      "description": "Node CPU usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "cpuUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 85 95"
+    },
+    {
+      "name": "cpuWaitPercent",
+      "description": "Node CPU IOwait %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "cpuWaitPercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 20 40"
+    },
+    {
+      "name": "loadAvg1",
+      "description": "1-minute load average",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "loadAvg1",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "loadAvg5",
+      "description": "5-minute load average",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "loadAvg5",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "loadAvg15",
+      "description": "15-minute load average",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "loadAvg15",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "cpuCores",
+      "description": "Logical CPU cores",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "cpuCores",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "cpuSockets",
+      "description": "Physical CPU sockets",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "cpuSockets",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memTotalBytes",
+      "description": "Total physical RAM (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "memTotalBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memUsedBytes",
+      "description": "Used physical RAM (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "memUsedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memFreeBytes",
+      "description": "Free physical RAM (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "memFreeBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memUsagePercent",
+      "description": "RAM usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "memUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 85 95"
+    },
+    {
+      "name": "swapTotalBytes",
+      "description": "Total swap (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "swapTotalBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "swapUsedBytes",
+      "description": "Used swap (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "swapUsedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "swapUsagePercent",
+      "description": "Swap usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "swapUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 50 80"
+    },
+    {
+      "name": "rootfsTotalBytes",
+      "description": "Root filesystem total (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "rootfsTotalBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "rootfsUsedBytes",
+      "description": "Root filesystem used (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "rootfsUsedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "rootfsUsagePercent",
+      "description": "Root filesystem usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "rootfsUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 80 90"
+    },
+    {
+      "name": "ksmSharedBytes",
+      "description": "KSM shared memory (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "ksmSharedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "uptimeSeconds",
+      "description": "Node uptime (seconds)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "uptimeSeconds",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "subscriptionActive",
+      "description": "Subscription status (1=Active, 0=Inactive)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "subscriptionActive",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    }
+  ],
+  "graphs": [
+    {
+      "name": "NodeCPU",
+      "title": "Node CPU and IOwait",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "consolidationFn": "average",
+          "name": "cpuUsagePercent"
+        },
+        {
+          "datapointName": "cpuWaitPercent",
+          "consolidationFn": "average",
+          "name": "cpuWaitPercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "color": "blue",
+          "legend": "CPU %",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "cpuWaitPercent",
+          "color": "red",
+          "legend": "IOwait %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "NodeLoad",
+      "title": "Node Load Average",
+      "verticalLabel": "Load",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "loadAvg1",
+          "consolidationFn": "average",
+          "name": "loadAvg1"
+        },
+        {
+          "datapointName": "loadAvg5",
+          "consolidationFn": "average",
+          "name": "loadAvg5"
+        },
+        {
+          "datapointName": "loadAvg15",
+          "consolidationFn": "average",
+          "name": "loadAvg15"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "loadAvg1",
+          "color": "blue",
+          "legend": "1m",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "loadAvg5",
+          "color": "red",
+          "legend": "5m",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "loadAvg15",
+          "color": "green",
+          "legend": "15m",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "NodeMemory",
+      "title": "Node Memory and Swap Utilization",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 3,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "memUsagePercent",
+          "consolidationFn": "average",
+          "name": "memUsagePercent"
+        },
+        {
+          "datapointName": "swapUsagePercent",
+          "consolidationFn": "average",
+          "name": "swapUsagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "memUsagePercent",
+          "color": "blue",
+          "legend": "RAM %",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "swapUsagePercent",
+          "color": "red",
+          "legend": "Swap %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "NodeMemoryBytes",
+      "title": "Node Memory Breakdown",
+      "verticalLabel": "Bytes",
+      "timeScale": "1day",
+      "displayPriority": 4,
+      "scale1024": true,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "memUsedBytes",
+          "consolidationFn": "average",
+          "name": "memUsedBytes"
+        },
+        {
+          "datapointName": "memFreeBytes",
+          "consolidationFn": "average",
+          "name": "memFreeBytes"
+        },
+        {
+          "datapointName": "ksmSharedBytes",
+          "consolidationFn": "average",
+          "name": "ksmSharedBytes"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "memUsedBytes",
+          "color": "blue",
+          "legend": "Used RAM",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "memFreeBytes",
+          "color": "red",
+          "legend": "Free RAM",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "ksmSharedBytes",
+          "color": "green",
+          "legend": "KSM Shared",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "NodeRootFS",
+      "title": "Node Root Filesystem Utilization",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 5,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "rootfsUsagePercent",
+          "consolidationFn": "average",
+          "name": "rootfsUsagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "rootfsUsagePercent",
+          "color": "blue",
+          "legend": "RootFS %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ]
+}

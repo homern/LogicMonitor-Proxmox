@@ -1,0 +1,239 @@
+{
+  "name": "Proxmox_VE_Storage",
+  "displayedAs": "Proxmox VE Storage Pools",
+  "description": "Multi-instance monitoring for Proxmox VE storage pools (active state, capacity, utilization %).",
+  "searchKeywords": "proxmox,virtualization,groovy",
+  "group": "Proxmox VE",
+  "appliesTo": "proxmox.api.token.id && (auto.proxmox.node.name || proxmox.node)",
+  "type": 0,
+  "dataSourceType": 1,
+  "technicalNotes": "",
+  "multiInstance": true,
+  "useWildValueAsUniqueIdentifier": true,
+  "collectionMethod": "batchscript",
+  "collectionInterval": "5m",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_Storage_Collect.groovy (BatchScript)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"proxmox.node.name is not set\")\n\n    def storages = client.get(\"/nodes/${node}/storage\", false) ?: []\n    storages.each { st ->\n        String name = st.storage.toString()\n        int active = (st.active ?: 0) as int\n        int enabled = (st.enabled ?: 0) as int\n        long total = (st.total ?: 0) as long\n        long used = (st.used ?: 0) as long\n        long avail = (st.avail ?: 0) as long\n        double usagePct = total > 0 ? (used * 100.0 / total) : ((st.used_fraction ?: 0.0) as double) * 100.0\n\n        println \"${name}.active=${active}\"\n        println \"${name}.enabled=${enabled}\"\n        println \"${name}.totalBytes=${total}\"\n        println \"${name}.usedBytes=${used}\"\n        println \"${name}.availBytes=${avail}\"\n        println \"${name}.usagePercent=${String.format('%.2f', usagePct)}\"\n    }\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_Storage Collect error: ${e.message}\")\n    return 1\n}\n"
+  },
+  "datapoints": [
+    {
+      "name": "active",
+      "description": "Storage active state (1=active, 0=inactive)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.active",
+      "useValue": "output",
+      "triggerInterval": 2,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "enabled",
+      "description": "Storage enabled state (1=enabled, 0=disabled)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.enabled",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "totalBytes",
+      "description": "Total storage capacity (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.totalBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "usedBytes",
+      "description": "Used storage capacity (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.usedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "availBytes",
+      "description": "Available storage capacity (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.availBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "usagePercent",
+      "description": "Storage utilization %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.usagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 80 90"
+    }
+  ],
+  "graphs": [
+    {
+      "name": "StorageUtilization",
+      "title": "Storage Utilization",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "usagePercent",
+          "consolidationFn": "average",
+          "name": "usagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "usagePercent",
+          "color": "blue",
+          "legend": "Used %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "StorageCapacity",
+      "title": "Storage Capacity",
+      "verticalLabel": "Bytes",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": true,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "usedBytes",
+          "consolidationFn": "average",
+          "name": "usedBytes"
+        },
+        {
+          "datapointName": "availBytes",
+          "consolidationFn": "average",
+          "name": "availBytes"
+        },
+        {
+          "datapointName": "totalBytes",
+          "consolidationFn": "average",
+          "name": "totalBytes"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "usedBytes",
+          "color": "blue",
+          "legend": "Used",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "availBytes",
+          "color": "red",
+          "legend": "Available",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "totalBytes",
+          "color": "green",
+          "legend": "Total",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ],
+  "overviewGraphs": [
+    {
+      "name": "StorageUtilizationOverview",
+      "title": "All Storage Pools Utilization",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "usagePercent",
+          "consolidationFn": "average",
+          "name": "usagePercent",
+          "aggregateMethod": "sum"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "usagePercent",
+          "color": "blue",
+          "legend": "##INSTANCE##",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ],
+      "aggregated": false
+    }
+  ],
+  "activeDiscovery": {
+    "enabled": true,
+    "discoveryMethod": "ad_script",
+    "discoveryInterval": "60m",
+    "deleteInactiveInstances": true,
+    "autoDeleteInstances": true,
+    "disableDiscoveredInstances": false,
+    "groupMethod": "none",
+    "filters": [],
+    "showDeletedInstanceDays": 0,
+    "params": {
+      "type": "groovy",
+      "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_Storage_AD.groovy (Active Discovery)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"proxmox.node.name is not set\")\n\n    def storages = client.get(\"/nodes/${node}/storage\", false) ?: []\n    storages.each { st ->\n        String name = st.storage.toString()\n        String type = (st.type ?: \"unknown\").toString().replaceAll(/[=#&\\r\\n]/, \"_\")\n        String content = (st.content ?: \"\").toString().replaceAll(/[=#&\\r\\n]/, \"_\")\n        String shared = ((st.shared ?: 0) as int == 1) ? \"true\" : \"false\"\n        println \"${name}##${name} (${type})##Proxmox Storage ${name}####auto.storage.type=${type}&auto.storage.shared=${shared}&auto.storage.content=${content}\"\n    }\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_Storage AD error: ${e.message}\")\n    return 1\n}\n"
+    }
+  }
+}

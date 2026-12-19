@@ -1,0 +1,305 @@
+{
+  "name": "Proxmox_VE_Troubleshooter",
+  "displayedAs": "Proxmox VE Troubleshooter",
+  "description": "Diagnoses Proxmox VE API connectivity, TLS/SSL handshake, token authentication, node matching, and RBAC permissions.",
+  "searchKeywords": "proxmox,virtualization,groovy",
+  "group": "Proxmox VE",
+  "appliesTo": "hasCategory(\"Proxmox\") || hasCategory(\"ProxmoxVE\") || proxmox.api.token.id",
+  "type": 0,
+  "dataSourceType": 1,
+  "technicalNotes": "",
+  "multiInstance": false,
+  "useWildValueAsUniqueIdentifier": false,
+  "collectionMethod": "script",
+  "collectionInterval": "5m",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "// Proxmox_VE_Troubleshooter.groovy (DataSource - Single Instance)\nimport groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.net.InetSocketAddress\nimport java.net.Socket\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nint propsConfigured = 0\nint tcpReachable = 0\nlong connectTimeMs = -1\nint sslHandshakeOk = 0\nint apiAuthOk = 0\nint httpStatusCode = 0\nint nodeMatched = 0\nint permNodesAudit = 0\nint permVmAudit = 0\nint permAccessAudit = 0\nint overallStatus = 3 // 1=OK, 2=Warning (optional perms), 3=Critical\n\ndef issues = []\n\nString host = (hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0) ?: \"\").toString().trim()\nString portStr = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\nint port = portStr.isInteger() ? portStr.toInteger() : 8006\nString tokenId = (hostProps.get(\"proxmox.api.token.id\") ?: \"\").toString().trim()\nString tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\") ?: \"\").toString().trim()\nString ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\nboolean sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\nString timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\nint timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n\n// 1. Properties Check\nif (host && tokenId && tokenSecret) {\n    propsConfigured = 1\n} else {\n    if (!host) issues << \"Missing system.hostname / system.ips\"\n    if (!tokenId) issues << \"Missing proxmox.api.token.id\"\n    if (!tokenSecret) issues << \"Missing proxmox.api.token.pass (or proxmox.api.token.secret)\"\n}\n\n// 2. TCP / DNS Reachability Check\nif (host) {\n    long t0 = System.currentTimeMillis()\n    Socket sock = new Socket()\n    try {\n        sock.connect(new InetSocketAddress(host, port), Math.min(timeoutMs, 10000))\n        connectTimeMs = System.currentTimeMillis() - t0\n        tcpReachable = 1\n    } catch (Exception e) {\n        issues << \"TCP connect to ${host}:${port} failed: ${e.message}\"\n    } finally {\n        try { sock.close() } catch (Exception ignored) {}\n    }\n}\n\ndef diagGet = { String path ->\n    String urlStr = \"https://${host}:${port}/api2/json${path}\"\n    HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n    if (sslIgnore) {\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n    conn.setRequestMethod(\"GET\")\n    conn.setConnectTimeout(timeoutMs)\n    conn.setReadTimeout(timeoutMs)\n    conn.setRequestProperty(\"Authorization\", \"PVEAPIToken=${tokenId}=${tokenSecret}\")\n    conn.setRequestProperty(\"Accept\", \"application/json\")\n    int code = conn.getResponseCode()\n    def data = null\n    if (code >= 200 && code < 300) {\n        data = new JsonSlurper().parseText(conn.getInputStream().getText(\"UTF-8\"))?.data\n    }\n    return [code: code, data: data]\n}\n\n// 3. SSL + API Auth Check\nif (propsConfigured == 1 && tcpReachable == 1) {\n    try {\n        def res = diagGet(\"/version\")\n        sslHandshakeOk = 1\n        httpStatusCode = res.code\n        if (res.code == 200) {\n            apiAuthOk = 1\n        } else if (res.code == 401) {\n            issues << \"API authentication failed (HTTP 401): verify proxmox.api.token.id and secret, or check if token expired\"\n        } else {\n            issues << \"Unexpected HTTP ${res.code} on /api2/json/version\"\n        }\n    } catch (Exception e) {\n        issues << \"SSL/HTTPS request failed (proxmox.ssl.ignore=${sslIgnore}): ${e.class.simpleName} - ${e.message}\"\n    }\n}\n\n// 4. Node Match & RBAC Permissions Check\nif (apiAuthOk == 1) {\n    String targetNode = (hostProps.get(\"auto.proxmox.node.name\") ?: hostProps.get(\"proxmox.node\") ?: \"\").toString().trim()\n    try {\n        def nodesRes = diagGet(\"/nodes\")\n        def nodes = (nodesRes.code == 200 && nodesRes.data instanceof List) ? nodesRes.data : []\n        if (!targetNode) {\n            String sysHost = host.toLowerCase()\n            String shortHost = sysHost.contains(\".\") ? sysHost.split(\"\\\\.\")[0] : sysHost\n            def match = nodes.find { n ->\n                String nn = (n.node ?: \"\").toString().toLowerCase()\n                nn == sysHost || nn == shortHost\n            }\n            if (match) targetNode = match.node\n            else if (nodes.size() == 1) targetNode = nodes[0].node\n        }\n        if (targetNode && nodes.any { it.node == targetNode }) {\n            nodeMatched = 1\n        } else {\n            issues << \"Could not match PVE node name (available: ${nodes.collect { it.node }.join(', ')}); set proxmox.node property\"\n        }\n    } catch (Exception e) {\n        issues << \"Failed querying /nodes: ${e.message}\"\n    }\n\n    if (nodeMatched == 1) {\n        try {\n            def st = diagGet(\"/nodes/${targetNode}/status\")\n            if (st.code == 200) permNodesAudit = 1\n            else issues << \"Missing Sys.Audit permission on /nodes/${targetNode}/status (HTTP ${st.code})\"\n        } catch (Exception e) {\n            issues << \"Error checking /nodes/${targetNode}/status: ${e.message}\"\n        }\n\n        try {\n            def vm = diagGet(\"/nodes/${targetNode}/qemu\")\n            if (vm.code == 200) permVmAudit = 1\n            else issues << \"Missing VM.Audit permission on /nodes/${targetNode}/qemu (HTTP ${vm.code})\"\n        } catch (Exception e) {\n            issues << \"Error checking /nodes/${targetNode}/qemu: ${e.message}\"\n        }\n\n        try {\n            def acc = diagGet(\"/access/users?full=1\")\n            if (acc.code == 200) permAccessAudit = 1\n            else issues << \"Optional: /access/users?full=1 returned HTTP ${acc.code} (API token expiry check skipped)\"\n        } catch (Exception ignored) {}\n    }\n}\n\nif (propsConfigured == 1 && tcpReachable == 1 && sslHandshakeOk == 1 && apiAuthOk == 1 && nodeMatched == 1 && permNodesAudit == 1 && permVmAudit == 1) {\n    overallStatus = (permAccessAudit == 1) ? 1 : 2\n} else {\n    overallStatus = 3\n}\n\nif (issues) {\n    System.err.println(\"Proxmox Troubleshooter Diagnostics:\\n - \" + issues.join(\"\\n - \"))\n}\n\nprintln \"propsConfigured=${propsConfigured}\"\nprintln \"tcpReachable=${tcpReachable}\"\nprintln \"connectTimeMs=${connectTimeMs}\"\nprintln \"sslHandshakeOk=${sslHandshakeOk}\"\nprintln \"apiAuthOk=${apiAuthOk}\"\nprintln \"httpStatusCode=${httpStatusCode}\"\nprintln \"nodeMatched=${nodeMatched}\"\nprintln \"permNodesAudit=${permNodesAudit}\"\nprintln \"permVmAudit=${permVmAudit}\"\nprintln \"permAccessAudit=${permAccessAudit}\"\nprintln \"overallStatus=${overallStatus}\"\n\nreturn 0\n"
+  },
+  "datapoints": [
+    {
+      "name": "propsConfigured",
+      "description": "Required LM properties configured (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "propsConfigured",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "tcpReachable",
+      "description": "TCP port reachable (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "tcpReachable",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "connectTimeMs",
+      "description": "TCP connect latency (ms)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "connectTimeMs",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "sslHandshakeOk",
+      "description": "TLS/SSL handshake succeeded (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "sslHandshakeOk",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "apiAuthOk",
+      "description": "PVEAPIToken authentication succeeded (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "apiAuthOk",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "httpStatusCode",
+      "description": "HTTP status code from /api2/json/version",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "httpStatusCode",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "nodeMatched",
+      "description": "PVE node name resolved (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "nodeMatched",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "permNodesAudit",
+      "description": "Permission check on /nodes/{node}/status (1=OK, 0=denied)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "permNodesAudit",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "permVmAudit",
+      "description": "Permission check on /nodes/{node}/qemu (1=OK, 0=denied)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "permVmAudit",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "permAccessAudit",
+      "description": "Optional permission check on /access/users for token expiry (1=OK, 0=denied)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "permAccessAudit",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "overallStatus",
+      "description": "Overall diagnostic status (1=OK, 2=Optional perm missing, 3=Critical issue)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "overallStatus",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 2 3"
+    }
+  ],
+  "graphs": [
+    {
+      "name": "TroubleshooterLatency",
+      "title": "Proxmox API TCP Connect Latency",
+      "verticalLabel": "ms",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "connectTimeMs",
+          "consolidationFn": "average",
+          "name": "connectTimeMs"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "connectTimeMs",
+          "color": "blue",
+          "legend": "Connect (ms)",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "TroubleshooterStatus",
+      "title": "Diagnostic Checks Status",
+      "verticalLabel": "Status",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "overallStatus",
+          "consolidationFn": "average",
+          "name": "overallStatus"
+        },
+        {
+          "datapointName": "tcpReachable",
+          "consolidationFn": "average",
+          "name": "tcpReachable"
+        },
+        {
+          "datapointName": "sslHandshakeOk",
+          "consolidationFn": "average",
+          "name": "sslHandshakeOk"
+        },
+        {
+          "datapointName": "apiAuthOk",
+          "consolidationFn": "average",
+          "name": "apiAuthOk"
+        },
+        {
+          "datapointName": "permNodesAudit",
+          "consolidationFn": "average",
+          "name": "permNodesAudit"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "overallStatus",
+          "color": "blue",
+          "legend": "Overall (1=OK)",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "tcpReachable",
+          "color": "red",
+          "legend": "TCP",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "sslHandshakeOk",
+          "color": "green",
+          "legend": "SSL",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "apiAuthOk",
+          "color": "orange",
+          "legend": "Auth",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "permNodesAudit",
+          "color": "purple",
+          "legend": "NodeAudit",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ]
+}

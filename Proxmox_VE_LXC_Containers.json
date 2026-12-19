@@ -1,0 +1,724 @@
+{
+  "name": "Proxmox_VE_LXC_Containers",
+  "displayedAs": "Proxmox VE LXC Containers",
+  "description": "Multi-instance monitoring for Proxmox LXC containers including CPU, RAM, Swap, Disk, I/O, and Snapshot count/age.",
+  "searchKeywords": "proxmox,virtualization,groovy",
+  "group": "Proxmox VE",
+  "appliesTo": "proxmox.api.token.id && (auto.proxmox.node.name || proxmox.node)",
+  "type": 0,
+  "dataSourceType": 1,
+  "technicalNotes": "",
+  "multiInstance": true,
+  "useWildValueAsUniqueIdentifier": true,
+  "collectionMethod": "batchscript",
+  "collectionInterval": "2m",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_LXC_Containers_Collect.groovy (BatchScript)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"auto.proxmox.node.name is not set\")\n\n    long nowEpoch = (System.currentTimeMillis() / 1000L) as long\n    def cts = client.get(\"/nodes/${node}/lxc\", false) ?: []\n\n    // Build per-CT newest backup map once (from backup-capable storages + vzdump tasks)\n    def latestBackupEpoch = [:]\n    def latestBackupSize = [:]\n    def storages = client.get(\"/nodes/${node}/storage\", true) ?: []\n    storages.each { st ->\n        if ((st.active ?: 0) as int == 1 && st.content?.toString()?.contains(\"backup\")) {\n            def backups = client.get(\"/nodes/${node}/storage/${st.storage}/content?content=backup\", true)\n            if (backups instanceof List) {\n                backups.each { b ->\n                    String bVmid = b.vmid?.toString()\n                    long ctime = (b.ctime ?: 0) as long\n                    long size = (b.size ?: 0) as long\n                    if (bVmid && ctime > 0) {\n                        if (!latestBackupEpoch.containsKey(bVmid) || ctime > latestBackupEpoch[bVmid]) {\n                            latestBackupEpoch[bVmid] = ctime\n                            latestBackupSize[bVmid] = size\n                        }\n                    }\n                }\n            }\n        }\n    }\n    def vzdumpTasks = client.get(\"/nodes/${node}/tasks?typefilter=vzdump&limit=200\", true)\n    if (vzdumpTasks instanceof List) {\n        vzdumpTasks.each { t ->\n            String tVmid = t.id?.toString()?.trim()\n            String tStatus = (t.status ?: \"\").toString()\n            long endtime = (t.endtime ?: 0) as long\n            if (tVmid && endtime > 0 && (tStatus == \"OK\" || tStatus.startsWith(\"WARNINGS:\"))) {\n                if (!latestBackupEpoch.containsKey(tVmid) || endtime > latestBackupEpoch[tVmid]) {\n                    latestBackupEpoch[tVmid] = endtime\n                }\n            }\n        }\n    }\n\n    cts.each { ct ->\n        if ((ct.template ?: 0) as int == 1) return\n        String vmid = ct.vmid.toString()\n        String statusStr = (ct.status ?: \"unknown\").toString().toLowerCase()\n        int statusCode = (statusStr == \"running\") ? 1 : (statusStr == \"stopped\" ? 0 : 2)\n\n        double cpuPct = ((ct.cpu ?: 0.0) as double) * 100.0\n        int cpus = (ct.cpus ?: 0) as int\n        long maxMem = (ct.maxmem ?: 0) as long\n        long usedMem = (ct.mem ?: 0) as long\n        double memPct = maxMem > 0 ? (usedMem * 100.0 / maxMem) : 0.0\n\n        long maxSwap = (ct.maxswap ?: 0) as long\n        long usedSwap = (ct.swap ?: 0) as long\n        double swapPct = maxSwap > 0 ? (usedSwap * 100.0 / maxSwap) : 0.0\n\n        long maxDisk = (ct.maxdisk ?: 0) as long\n        long usedDisk = (ct.disk ?: 0) as long\n        double diskPct = maxDisk > 0 ? (usedDisk * 100.0 / maxDisk) : 0.0\n\n        long diskRead = (ct.diskread ?: 0) as long\n        long diskWrite = (ct.diskwrite ?: 0) as long\n        long netIn = (ct.netin ?: 0) as long\n        long netOut = (ct.netout ?: 0) as long\n        long uptime = (ct.uptime ?: 0) as long\n\n        def cur = client.get(\"/nodes/${node}/lxc/${vmid}/status/current\", true)\n        def cfg = client.get(\"/nodes/${node}/lxc/${vmid}/config\", true)\n\n        int isLocked = (cur?.lock || ct.lock) ? 1 : 0\n        int haManaged = ((cur?.ha?.managed ?: 0) as int == 1) ? 1 : 0\n        int onBoot = ((cfg?.onboot ?: 0) as int == 1) ? 1 : 0\n        int isProtected = ((cfg?.protection ?: 0) as int == 1) ? 1 : 0\n\n        int snapCount = 0\n        double oldestSnapDays = 0.0\n        def snaps = client.get(\"/nodes/${node}/lxc/${vmid}/snapshot\", true)\n        if (snaps instanceof List) {\n            def realSnaps = snaps.findAll { it.name && it.name != \"current\" && it.snaptime }\n            snapCount = realSnaps.size()\n            if (snapCount > 0) {\n                def agesDays = realSnaps.collect { Math.max(0.0, (nowEpoch - (it.snaptime as long)) / 86400.0) }\n                oldestSnapDays = agesDays.max()\n            }\n        }\n\n        double lastBackupAgeHours = -1.0\n        long lastBackupSize = latestBackupSize.containsKey(vmid) ? (latestBackupSize[vmid] as long) : 0L\n        if (latestBackupEpoch.containsKey(vmid)) {\n            lastBackupAgeHours = Math.max(0.0, (nowEpoch - (latestBackupEpoch[vmid] as long)) / 3600.0)\n        }\n\n        println \"${vmid}.statusCode=${statusCode}\"\n        println \"${vmid}.cpuUsagePercent=${String.format('%.2f', cpuPct)}\"\n        println \"${vmid}.cpusAllocated=${cpus}\"\n        println \"${vmid}.memAllocatedBytes=${maxMem}\"\n        println \"${vmid}.memUsedBytes=${usedMem}\"\n        println \"${vmid}.memUsagePercent=${String.format('%.2f', memPct)}\"\n        println \"${vmid}.swapAllocatedBytes=${maxSwap}\"\n        println \"${vmid}.swapUsedBytes=${usedSwap}\"\n        println \"${vmid}.swapUsagePercent=${String.format('%.2f', swapPct)}\"\n        println \"${vmid}.diskAllocatedBytes=${maxDisk}\"\n        println \"${vmid}.diskUsedBytes=${usedDisk}\"\n        println \"${vmid}.diskUsagePercent=${String.format('%.2f', diskPct)}\"\n        println \"${vmid}.diskReadBytesTotal=${diskRead}\"\n        println \"${vmid}.diskWriteBytesTotal=${diskWrite}\"\n        println \"${vmid}.netInBytesTotal=${netIn}\"\n        println \"${vmid}.netOutBytesTotal=${netOut}\"\n        println \"${vmid}.uptimeSeconds=${uptime}\"\n        println \"${vmid}.snapshotCount=${snapCount}\"\n        println \"${vmid}.oldestSnapshotAgeDays=${String.format('%.2f', oldestSnapDays)}\"\n        println \"${vmid}.isLocked=${isLocked}\"\n        println \"${vmid}.haManaged=${haManaged}\"\n        println \"${vmid}.onBoot=${onBoot}\"\n        println \"${vmid}.protected=${isProtected}\"\n        println \"${vmid}.lastBackupAgeHours=${String.format('%.2f', lastBackupAgeHours)}\"\n        println \"${vmid}.lastBackupSizeBytes=${lastBackupSize}\"\n    }\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_LXC_Containers Collect error: ${e.message}\")\n    return 1\n}\n"
+  },
+  "datapoints": [
+    {
+      "name": "statusCode",
+      "description": "Container status (1=running, 0=stopped, 2=other)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.statusCode",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "cpuUsagePercent",
+      "description": "Container CPU usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.cpuUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 85 95"
+    },
+    {
+      "name": "cpusAllocated",
+      "description": "Allocated CPUs",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.cpusAllocated",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memAllocatedBytes",
+      "description": "Allocated RAM (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.memAllocatedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memUsedBytes",
+      "description": "Used RAM (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.memUsedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memUsagePercent",
+      "description": "Container RAM usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.memUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 90 97"
+    },
+    {
+      "name": "swapAllocatedBytes",
+      "description": "Allocated Swap (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.swapAllocatedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "swapUsedBytes",
+      "description": "Used Swap (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.swapUsedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "swapUsagePercent",
+      "description": "Container Swap usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.swapUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 50 80"
+    },
+    {
+      "name": "diskAllocatedBytes",
+      "description": "Allocated Disk (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskAllocatedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "diskUsedBytes",
+      "description": "Used Disk (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskUsedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "diskUsagePercent",
+      "description": "Container Disk usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 80 90"
+    },
+    {
+      "name": "diskReadBytesTotal",
+      "description": "Disk read bytes/sec",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskReadBytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "diskWriteBytesTotal",
+      "description": "Disk write bytes/sec",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskWriteBytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "netInBytesTotal",
+      "description": "Network inbound bytes/sec",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.netInBytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "netOutBytesTotal",
+      "description": "Network outbound bytes/sec",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.netOutBytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "uptimeSeconds",
+      "description": "Container uptime (seconds)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.uptimeSeconds",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "snapshotCount",
+      "description": "Number of container snapshots",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.snapshotCount",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 5 10"
+    },
+    {
+      "name": "oldestSnapshotAgeDays",
+      "description": "Age of oldest snapshot (days)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.oldestSnapshotAgeDays",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 7 30"
+    },
+    {
+      "name": "isLocked",
+      "description": "Container lock active (1=locked, 0=unlocked)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.isLocked",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "haManaged",
+      "description": "HA managed flag (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.haManaged",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "onBoot",
+      "description": "Start at boot flag (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.onBoot",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "protected",
+      "description": "Protection flag (1=protected, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.protected",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "lastBackupAgeHours",
+      "description": "Hours since last backup (-1 if none found)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.lastBackupAgeHours",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 26 50"
+    },
+    {
+      "name": "lastBackupSizeBytes",
+      "description": "Size of last backup archive (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.lastBackupSizeBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    }
+  ],
+  "graphs": [
+    {
+      "name": "LXCCPU",
+      "title": "LXC CPU Usage",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "consolidationFn": "average",
+          "name": "cpuUsagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "color": "blue",
+          "legend": "CPU %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "LXCMemory",
+      "title": "LXC Memory and Swap",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "memUsagePercent",
+          "consolidationFn": "average",
+          "name": "memUsagePercent"
+        },
+        {
+          "datapointName": "swapUsagePercent",
+          "consolidationFn": "average",
+          "name": "swapUsagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "memUsagePercent",
+          "color": "blue",
+          "legend": "RAM %",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "swapUsagePercent",
+          "color": "red",
+          "legend": "Swap %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "LXCDisk",
+      "title": "LXC Disk Utilization",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 3,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "diskUsagePercent",
+          "consolidationFn": "average",
+          "name": "diskUsagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "diskUsagePercent",
+          "color": "blue",
+          "legend": "Disk %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "LXCDiskIO",
+      "title": "LXC Disk I/O",
+      "verticalLabel": "Bytes/sec",
+      "timeScale": "1day",
+      "displayPriority": 4,
+      "scale1024": true,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "diskReadBytesTotal",
+          "consolidationFn": "average",
+          "name": "diskReadBytesTotal"
+        },
+        {
+          "datapointName": "diskWriteBytesTotal",
+          "consolidationFn": "average",
+          "name": "diskWriteBytesTotal"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "diskReadBytesTotal",
+          "color": "blue",
+          "legend": "Read",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "diskWriteBytesTotal",
+          "color": "red",
+          "legend": "Write",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "LXCNetworkIO",
+      "title": "LXC Network I/O",
+      "verticalLabel": "Bytes/sec",
+      "timeScale": "1day",
+      "displayPriority": 5,
+      "scale1024": true,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "netInBytesTotal",
+          "consolidationFn": "average",
+          "name": "netInBytesTotal"
+        },
+        {
+          "datapointName": "netOutBytesTotal",
+          "consolidationFn": "average",
+          "name": "netOutBytesTotal"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "netInBytesTotal",
+          "color": "blue",
+          "legend": "Inbound",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "netOutBytesTotal",
+          "color": "red",
+          "legend": "Outbound",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "LXCSnapshots",
+      "title": "LXC Snapshots and Age",
+      "verticalLabel": "Count / Days",
+      "timeScale": "1day",
+      "displayPriority": 6,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "snapshotCount",
+          "consolidationFn": "average",
+          "name": "snapshotCount"
+        },
+        {
+          "datapointName": "oldestSnapshotAgeDays",
+          "consolidationFn": "average",
+          "name": "oldestSnapshotAgeDays"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "snapshotCount",
+          "color": "blue",
+          "legend": "Snapshots",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "oldestSnapshotAgeDays",
+          "color": "red",
+          "legend": "Oldest Age (Days)",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "LXCBackupAge",
+      "title": "LXC Last Backup Age",
+      "verticalLabel": "Hours",
+      "timeScale": "1day",
+      "displayPriority": 7,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "lastBackupAgeHours",
+          "consolidationFn": "average",
+          "name": "lastBackupAgeHours"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "lastBackupAgeHours",
+          "color": "blue",
+          "legend": "Backup Age (h)",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ],
+  "overviewGraphs": [
+    {
+      "name": "LXCCPUOverview",
+      "title": "All LXC Containers CPU Usage",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "consolidationFn": "average",
+          "name": "cpuUsagePercent",
+          "aggregateMethod": "sum"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "color": "blue",
+          "legend": "##INSTANCE##",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ],
+      "aggregated": false
+    },
+    {
+      "name": "LXCMemoryOverview",
+      "title": "All LXC Containers Memory Usage",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "memUsagePercent",
+          "consolidationFn": "average",
+          "name": "memUsagePercent",
+          "aggregateMethod": "sum"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "memUsagePercent",
+          "color": "blue",
+          "legend": "##INSTANCE##",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ],
+      "aggregated": false
+    }
+  ],
+  "activeDiscovery": {
+    "enabled": true,
+    "discoveryMethod": "ad_script",
+    "discoveryInterval": "15m",
+    "deleteInactiveInstances": true,
+    "autoDeleteInstances": true,
+    "disableDiscoveredInstances": false,
+    "groupMethod": "none",
+    "filters": [],
+    "showDeletedInstanceDays": 0,
+    "params": {
+      "type": "groovy",
+      "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_LXC_Containers_AD.groovy (Active Discovery)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"proxmox.node.name is not set\")\n\n    def cts = client.get(\"/nodes/${node}/lxc\", false) ?: []\n    cts.each { ct ->\n        if ((ct.template ?: 0) as int == 1) return\n        String vmid = ct.vmid.toString()\n        String ctName = (ct.name ?: \"ct-${vmid}\").toString().replaceAll(/[=#&\\r\\n]/, \"_\")\n        String tags = (ct.tags ?: \"\").toString().replaceAll(/[=#&\\r\\n]/, \"_\")\n        String alias = \"${vmid} - ${ctName}\"\n        println \"${vmid}##${alias}##Proxmox LXC Container ${ctName}####auto.ctid=${vmid}&auto.ct.name=${ctName}&auto.ct.tags=${tags}\"\n    }\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_LXC_Containers AD error: ${e.message}\")\n    return 1\n}\n"
+    }
+  }
+}

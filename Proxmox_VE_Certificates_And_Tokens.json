@@ -1,0 +1,158 @@
+{
+  "name": "Proxmox_VE_Certificates_And_Tokens",
+  "displayedAs": "Proxmox VE Certificates and API Tokens",
+  "description": "Monitors expiration of Proxmox node SSL certificates and API token secrets.",
+  "searchKeywords": "proxmox,virtualization,groovy",
+  "group": "Proxmox VE",
+  "appliesTo": "proxmox.api.token.id && (auto.proxmox.node.name || proxmox.node)",
+  "type": 0,
+  "dataSourceType": 1,
+  "technicalNotes": "",
+  "multiInstance": true,
+  "useWildValueAsUniqueIdentifier": true,
+  "collectionMethod": "batchscript",
+  "collectionInterval": "60m",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_Certificates_And_Tokens_Collect.groovy (BatchScript)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"proxmox.node.name is not set\")\n\n    long nowEpoch = (System.currentTimeMillis() / 1000L) as long\n\n    // 1. Node SSL Certificates\n    def certs = client.get(\"/nodes/${node}/certificates/info\", true)\n    if (certs instanceof List) {\n        certs.each { c ->\n            String filename = (c.filename ?: \"unknown.pem\").toString()\n            String wild = \"cert_\" + filename.replaceAll(/[^a-zA-Z0-9_.-]/, \"_\")\n            long notAfter = (c.notafter ?: 0) as long\n            double daysLeft = notAfter > 0 ? ((notAfter - nowEpoch) / 86400.0) : 99999.0\n            int expired = (notAfter > 0 && notAfter <= nowEpoch) ? 1 : 0\n\n            println \"${wild}.daysUntilExpiry=${String.format('%.2f', daysLeft)}\"\n            println \"${wild}.isExpired=${expired}\"\n            println \"${wild}.neverExpires=${notAfter == 0 ? 1 : 0}\"\n            println \"${wild}.itemType=1\"\n        }\n    }\n\n    // 2. API Tokens\n    def users = client.get(\"/access/users?full=1\", true)\n    if (users instanceof List) {\n        users.each { u ->\n            String userid = u.userid?.toString()\n            if (!userid) return\n            def emitToken = { String tid, def t ->\n                String fullToken = \"${userid}!${tid}\"\n                String wild = \"token_\" + fullToken.replaceAll(/[^a-zA-Z0-9_.-]/, \"_\")\n                long expire = (t?.expire ?: 0) as long\n                int never = (expire == 0) ? 1 : 0\n                double daysLeft = (never == 1) ? 99999.0 : ((expire - nowEpoch) / 86400.0)\n                int expired = (never == 0 && expire <= nowEpoch) ? 1 : 0\n\n                println \"${wild}.daysUntilExpiry=${String.format('%.2f', daysLeft)}\"\n                println \"${wild}.isExpired=${expired}\"\n                println \"${wild}.neverExpires=${never}\"\n                println \"${wild}.itemType=2\"\n            }\n            if (u.tokens instanceof List) {\n                u.tokens.each { t -> if (t.tokenid) emitToken(t.tokenid.toString(), t) }\n            } else if (u.tokens instanceof Map) {\n                u.tokens.each { tid, t -> emitToken(tid.toString(), t) }\n            }\n        }\n    }\n\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_Certificates_And_Tokens Collect error: ${e.message}\")\n    return 1\n}\n"
+  },
+  "datapoints": [
+    {
+      "name": "daysUntilExpiry",
+      "description": "Days until expiration (99999 if no expiry)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.daysUntilExpiry",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "<= 30 14"
+    },
+    {
+      "name": "isExpired",
+      "description": "Expired flag (1=expired, 0=valid)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.isExpired",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "= 1"
+    },
+    {
+      "name": "neverExpires",
+      "description": "Never expires flag (1=never, 0=has expiry)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.neverExpires",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "itemType",
+      "description": "Item type (1=SSL Certificate, 2=API Token)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.itemType",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    }
+  ],
+  "graphs": [
+    {
+      "name": "CertTokenExpiry",
+      "title": "Days Until Expiration",
+      "verticalLabel": "Days",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "daysUntilExpiry",
+          "consolidationFn": "average",
+          "name": "daysUntilExpiry"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "daysUntilExpiry",
+          "color": "blue",
+          "legend": "Days Remaining",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ],
+  "overviewGraphs": [
+    {
+      "name": "CertTokenExpiryOverview",
+      "title": "Certificates and Tokens Expiration Overview",
+      "verticalLabel": "Days",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "daysUntilExpiry",
+          "consolidationFn": "average",
+          "name": "daysUntilExpiry",
+          "aggregateMethod": "sum"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "daysUntilExpiry",
+          "color": "blue",
+          "legend": "##INSTANCE##",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ],
+      "aggregated": false
+    }
+  ],
+  "activeDiscovery": {
+    "enabled": true,
+    "discoveryMethod": "ad_script",
+    "discoveryInterval": "60m",
+    "deleteInactiveInstances": true,
+    "autoDeleteInstances": true,
+    "disableDiscoveredInstances": false,
+    "groupMethod": "none",
+    "filters": [],
+    "showDeletedInstanceDays": 0,
+    "params": {
+      "type": "groovy",
+      "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_Certificates_And_Tokens_AD.groovy (Active Discovery)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"proxmox.node.name is not set\")\n\n    // 1. Node SSL Certificates\n    def certs = client.get(\"/nodes/${node}/certificates/info\", true)\n    if (certs instanceof List) {\n        certs.each { c ->\n            String filename = (c.filename ?: \"unknown.pem\").toString()\n            String wild = \"cert_\" + filename.replaceAll(/[^a-zA-Z0-9_.-]/, \"_\")\n            String issuer = (c.issuer ?: \"\").toString().replaceAll(/[=#&\\r\\n]/, \"_\")\n            println \"${wild}##Cert: ${filename}##Proxmox SSL Certificate ${filename}####auto.item.type=certificate&auto.cert.issuer=${issuer}\"\n        }\n    }\n\n    // 2. API Tokens (gracefully skipped if permission is insufficient)\n    def users = client.get(\"/access/users?full=1\", true)\n    if (users instanceof List) {\n        users.each { u ->\n            String userid = u.userid?.toString()\n            if (!userid) return\n            if (u.tokens instanceof List) {\n                u.tokens.each { t ->\n                    String tid = t.tokenid?.toString()\n                    if (!tid) return\n                    String fullToken = \"${userid}!${tid}\"\n                    String wild = \"token_\" + fullToken.replaceAll(/[^a-zA-Z0-9_.-]/, \"_\")\n                    println \"${wild}##Token: ${fullToken}##Proxmox API Token ${fullToken}####auto.item.type=api_token&auto.token.user=${userid}\"\n                }\n            } else if (u.tokens instanceof Map) {\n                u.tokens.each { tid, t ->\n                    String fullToken = \"${userid}!${tid}\"\n                    String wild = \"token_\" + fullToken.replaceAll(/[^a-zA-Z0-9_.-]/, \"_\")\n                    println \"${wild}##Token: ${fullToken}##Proxmox API Token ${fullToken}####auto.item.type=api_token&auto.token.user=${userid}\"\n                }\n            }\n        }\n    }\n\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_Certificates_And_Tokens AD error: ${e.message}\")\n    return 1\n}\n"
+    }
+  }
+}

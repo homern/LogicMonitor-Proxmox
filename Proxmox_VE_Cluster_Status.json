@@ -1,0 +1,221 @@
+{
+  "name": "Proxmox_VE_Cluster_Status",
+  "displayedAs": "Proxmox VE Cluster and HA Status",
+  "description": "Monitors Proxmox VE cluster quorum, online/offline nodes, and HA status.",
+  "searchKeywords": "proxmox,virtualization,groovy",
+  "group": "Proxmox VE",
+  "appliesTo": "proxmox.api.token.id && auto.proxmox.cluster.mode == \"cluster\"",
+  "type": 0,
+  "dataSourceType": 1,
+  "technicalNotes": "",
+  "multiInstance": false,
+  "useWildValueAsUniqueIdentifier": false,
+  "collectionMethod": "script",
+  "collectionInterval": "1m",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_Cluster_Status.groovy (DataSource - Single Instance)\ntry {\n    def client = new PveClient(hostProps)\n    def clusterStatus = client.get(\"/cluster/status\", false) ?: []\n\n    int quorate = 0\n    int nodesTotal = 0\n    int nodesOnline = 0\n    int nodesOffline = 0\n\n    clusterStatus.each { item ->\n        if (item.type == \"cluster\") {\n            quorate = (item.quorate ?: 0) as int\n        } else if (item.type == \"node\") {\n            nodesTotal++\n            if ((item.online ?: 0) as int == 1) {\n                nodesOnline++\n            } else {\n                nodesOffline++\n            }\n        }\n    }\n\n    int haManagerActive = 1\n    int haResourcesError = 0\n    def haStatus = client.get(\"/cluster/ha/status/current\", true)\n    if (haStatus instanceof List) {\n        haStatus.each { item ->\n            if (item.type == \"quorum\" && item.status != \"OK\") {\n                haManagerActive = 0\n            } else if (item.type == \"service\" && item.state == \"error\") {\n                haResourcesError++\n            }\n        }\n    }\n\n    println \"quorate=${quorate}\"\n    println \"nodesTotal=${nodesTotal}\"\n    println \"nodesOnline=${nodesOnline}\"\n    println \"nodesOffline=${nodesOffline}\"\n    println \"haManagerActive=${haManagerActive}\"\n    println \"haResourcesError=${haResourcesError}\"\n\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_Cluster_Status error: ${e.message}\")\n    return 1\n}\n"
+  },
+  "datapoints": [
+    {
+      "name": "quorate",
+      "description": "Cluster quorum state (1=quorate, 0=no quorum)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "quorate",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "nodesTotal",
+      "description": "Total configured cluster nodes",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "nodesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "nodesOnline",
+      "description": "Online cluster nodes",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "nodesOnline",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "nodesOffline",
+      "description": "Offline cluster nodes",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "nodesOffline",
+      "useValue": "output",
+      "triggerInterval": 2,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 1 2"
+    },
+    {
+      "name": "haManagerActive",
+      "description": "HA Manager quorum status (1=OK, 0=Error)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "haManagerActive",
+      "useValue": "output",
+      "triggerInterval": 2,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": "!= 1"
+    },
+    {
+      "name": "haResourcesError",
+      "description": "Number of HA resources in error state",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "haResourcesError",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 1"
+    }
+  ],
+  "graphs": [
+    {
+      "name": "ClusterNodes",
+      "title": "Cluster Nodes",
+      "verticalLabel": "Nodes",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "nodesTotal",
+          "consolidationFn": "average",
+          "name": "nodesTotal"
+        },
+        {
+          "datapointName": "nodesOnline",
+          "consolidationFn": "average",
+          "name": "nodesOnline"
+        },
+        {
+          "datapointName": "nodesOffline",
+          "consolidationFn": "average",
+          "name": "nodesOffline"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "nodesTotal",
+          "color": "blue",
+          "legend": "Total",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "nodesOnline",
+          "color": "red",
+          "legend": "Online",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "nodesOffline",
+          "color": "green",
+          "legend": "Offline",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "ClusterQuorumAndHA",
+      "title": "Quorum and HA Status",
+      "verticalLabel": "State / Count",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "quorate",
+          "consolidationFn": "average",
+          "name": "quorate"
+        },
+        {
+          "datapointName": "haManagerActive",
+          "consolidationFn": "average",
+          "name": "haManagerActive"
+        },
+        {
+          "datapointName": "haResourcesError",
+          "consolidationFn": "average",
+          "name": "haResourcesError"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "quorate",
+          "color": "blue",
+          "legend": "Quorate (1=OK)",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "haManagerActive",
+          "color": "red",
+          "legend": "HA Active (1=OK)",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "haResourcesError",
+          "color": "green",
+          "legend": "HA Errors",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ]
+}

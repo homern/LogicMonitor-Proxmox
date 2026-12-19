@@ -1,0 +1,292 @@
+{
+  "name": "Proxmox_VE_Ceph_Status",
+  "displayedAs": "Proxmox VE Ceph Status",
+  "description": "Monitors Ceph cluster health, OSDs, PGs, and capacity via Proxmox VE API.",
+  "searchKeywords": "proxmox,virtualization,groovy",
+  "group": "Proxmox VE",
+  "appliesTo": "proxmox.api.token.id && auto.proxmox.ceph.enabled == \"true\"",
+  "type": 0,
+  "dataSourceType": 1,
+  "technicalNotes": "",
+  "multiInstance": false,
+  "useWildValueAsUniqueIdentifier": false,
+  "collectionMethod": "script",
+  "collectionInterval": "2m",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_Ceph_Status.groovy (DataSource - Single Instance)\ntry {\n    def client = new PveClient(hostProps)\n    def ceph = client.get(\"/cluster/ceph/status\", true)\n    if (!ceph) {\n        return 0\n    }\n\n    String healthStr = (ceph.health?.status ?: \"HEALTH_ERR\").toString().toUpperCase()\n    int healthCode = (healthStr == \"HEALTH_OK\") ? 1 : (healthStr == \"HEALTH_WARN\" ? 2 : 3)\n\n    int osdsTotal = (ceph.osdmap?.num_osds ?: ceph.osdmap?.osdmap?.num_osds ?: 0) as int\n    int osdsUp = (ceph.osdmap?.num_up_osds ?: ceph.osdmap?.osdmap?.num_up_osds ?: 0) as int\n    int osdsIn = (ceph.osdmap?.num_in_osds ?: ceph.osdmap?.osdmap?.num_in_osds ?: 0) as int\n\n    long bytesTotal = (ceph.pgmap?.bytes_total ?: 0) as long\n    long bytesUsed = (ceph.pgmap?.bytes_used ?: 0) as long\n    long bytesAvail = (ceph.pgmap?.bytes_avail ?: 0) as long\n    double usagePct = bytesTotal > 0 ? (bytesUsed * 100.0 / bytesTotal) : 0.0\n    int numPgs = (ceph.pgmap?.num_pgs ?: 0) as int\n\n    println \"healthCode=${healthCode}\"\n    println \"osdsTotal=${osdsTotal}\"\n    println \"osdsUp=${osdsUp}\"\n    println \"osdsIn=${osdsIn}\"\n    println \"bytesTotal=${bytesTotal}\"\n    println \"bytesUsed=${bytesUsed}\"\n    println \"bytesAvail=${bytesAvail}\"\n    println \"usagePercent=${String.format('%.2f', usagePct)}\"\n    println \"numPgs=${numPgs}\"\n\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_Ceph_Status error: ${e.message}\")\n    return 1\n}\n"
+  },
+  "datapoints": [
+    {
+      "name": "healthCode",
+      "description": "Ceph health (1=HEALTH_OK, 2=HEALTH_WARN, 3=HEALTH_ERR)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "healthCode",
+      "useValue": "output",
+      "triggerInterval": 2,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 2 3"
+    },
+    {
+      "name": "osdsTotal",
+      "description": "Total OSDs",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "osdsTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "osdsUp",
+      "description": "OSDs Up",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "osdsUp",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "osdsIn",
+      "description": "OSDs In",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "osdsIn",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "bytesTotal",
+      "description": "Total Ceph capacity (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "bytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "bytesUsed",
+      "description": "Used Ceph capacity (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "bytesUsed",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "bytesAvail",
+      "description": "Available Ceph capacity (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "bytesAvail",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "usagePercent",
+      "description": "Ceph capacity utilization %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "usagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 80 90"
+    },
+    {
+      "name": "numPgs",
+      "description": "Number of Placement Groups",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "numPgs",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    }
+  ],
+  "graphs": [
+    {
+      "name": "CephOSDs",
+      "title": "Ceph OSD Status",
+      "verticalLabel": "OSDs",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "osdsTotal",
+          "consolidationFn": "average",
+          "name": "osdsTotal"
+        },
+        {
+          "datapointName": "osdsUp",
+          "consolidationFn": "average",
+          "name": "osdsUp"
+        },
+        {
+          "datapointName": "osdsIn",
+          "consolidationFn": "average",
+          "name": "osdsIn"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "osdsTotal",
+          "color": "blue",
+          "legend": "Total",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "osdsUp",
+          "color": "red",
+          "legend": "Up",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "osdsIn",
+          "color": "green",
+          "legend": "In",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "CephUtilization",
+      "title": "Ceph Utilization",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "usagePercent",
+          "consolidationFn": "average",
+          "name": "usagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "usagePercent",
+          "color": "blue",
+          "legend": "Used %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "CephCapacity",
+      "title": "Ceph Capacity",
+      "verticalLabel": "Bytes",
+      "timeScale": "1day",
+      "displayPriority": 3,
+      "scale1024": true,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "bytesUsed",
+          "consolidationFn": "average",
+          "name": "bytesUsed"
+        },
+        {
+          "datapointName": "bytesAvail",
+          "consolidationFn": "average",
+          "name": "bytesAvail"
+        },
+        {
+          "datapointName": "bytesTotal",
+          "consolidationFn": "average",
+          "name": "bytesTotal"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "bytesUsed",
+          "color": "blue",
+          "legend": "Used",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "bytesAvail",
+          "color": "red",
+          "legend": "Available",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "bytesTotal",
+          "color": "green",
+          "legend": "Total",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,940 @@
+{
+  "name": "Proxmox_VE_QEMU_VMs",
+  "displayedAs": "Proxmox VE QEMU VMs",
+  "description": "Multi-instance monitoring for Proxmox QEMU/KVM VMs including CPU, RAM, Disk/Net I/O, Guest Agent, and Snapshot count/age.",
+  "searchKeywords": "proxmox,virtualization,groovy",
+  "group": "Proxmox VE",
+  "appliesTo": "proxmox.api.token.id && (auto.proxmox.node.name || proxmox.node)",
+  "type": 0,
+  "dataSourceType": 1,
+  "technicalNotes": "",
+  "multiInstance": true,
+  "useWildValueAsUniqueIdentifier": true,
+  "collectionMethod": "batchscript",
+  "collectionInterval": "2m",
+  "collectionAttrs": {
+    "type": "groovy",
+    "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_QEMU_VMs_Collect.groovy (BatchScript)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"auto.proxmox.node.name is not set\")\n\n    long nowEpoch = (System.currentTimeMillis() / 1000L) as long\n    def vms = client.get(\"/nodes/${node}/qemu\", false) ?: []\n\n    // Build per-VM newest backup map once (from backup-capable storages + vzdump tasks)\n    def latestBackupEpoch = [:] // vmid -> epoch\n    def latestBackupSize = [:]  // vmid -> bytes\n    def storages = client.get(\"/nodes/${node}/storage\", true) ?: []\n    storages.each { st ->\n        if ((st.active ?: 0) as int == 1 && st.content?.toString()?.contains(\"backup\")) {\n            def backups = client.get(\"/nodes/${node}/storage/${st.storage}/content?content=backup\", true)\n            if (backups instanceof List) {\n                backups.each { b ->\n                    String bVmid = b.vmid?.toString()\n                    long ctime = (b.ctime ?: 0) as long\n                    long size = (b.size ?: 0) as long\n                    if (bVmid && ctime > 0) {\n                        if (!latestBackupEpoch.containsKey(bVmid) || ctime > latestBackupEpoch[bVmid]) {\n                            latestBackupEpoch[bVmid] = ctime\n                            latestBackupSize[bVmid] = size\n                        }\n                    }\n                }\n            }\n        }\n    }\n    def vzdumpTasks = client.get(\"/nodes/${node}/tasks?typefilter=vzdump&limit=200\", true)\n    if (vzdumpTasks instanceof List) {\n        vzdumpTasks.each { t ->\n            String tVmid = t.id?.toString()?.trim()\n            String tStatus = (t.status ?: \"\").toString()\n            long endtime = (t.endtime ?: 0) as long\n            if (tVmid && endtime > 0 && (tStatus == \"OK\" || tStatus.startsWith(\"WARNINGS:\"))) {\n                if (!latestBackupEpoch.containsKey(tVmid) || endtime > latestBackupEpoch[tVmid]) {\n                    latestBackupEpoch[tVmid] = endtime\n                }\n            }\n        }\n    }\n\n    vms.each { vm ->\n        if ((vm.template ?: 0) as int == 1) return\n        String vmid = vm.vmid.toString()\n        String statusStr = (vm.status ?: \"unknown\").toString().toLowerCase()\n        int statusCode = (statusStr == \"running\") ? 1 : (statusStr == \"stopped\" ? 0 : (statusStr == \"paused\" ? 2 : 3))\n\n        double cpuPct = ((vm.cpu ?: 0.0) as double) * 100.0\n        int cpus = (vm.cpus ?: 0) as int\n        long maxMem = (vm.maxmem ?: 0) as long\n        long usedMem = (vm.mem ?: 0) as long\n        double memPct = maxMem > 0 ? (usedMem * 100.0 / maxMem) : 0.0\n        long diskRead = (vm.diskread ?: 0) as long\n        long diskWrite = (vm.diskwrite ?: 0) as long\n        long netIn = (vm.netin ?: 0) as long\n        long netOut = (vm.netout ?: 0) as long\n        long uptime = (vm.uptime ?: 0) as long\n\n        // Detailed status/current & config\n        def cur = client.get(\"/nodes/${node}/qemu/${vmid}/status/current\", true)\n        def cfg = client.get(\"/nodes/${node}/qemu/${vmid}/config\", true)\n\n        int isLocked = (cur?.lock || vm.lock) ? 1 : 0\n        int haManaged = ((cur?.ha?.managed ?: 0) as int == 1) ? 1 : 0\n        int onBoot = ((cfg?.onboot ?: 0) as int == 1) ? 1 : 0\n        int isProtected = ((cfg?.protection ?: 0) as int == 1) ? 1 : 0\n        String agentCfgStr = (cfg?.agent ?: \"\").toString()\n        int agentConfigured = (agentCfgStr == \"1\" || agentCfgStr.startsWith(\"1,\") || agentCfgStr.contains(\"enabled=1\")) ? 1 : 0\n        long memHost = (cur?.memhost ?: 0) as long\n\n        double psiCpu = (cur?.pressurecpusome ?: 0.0) as double\n        double psiIo = (cur?.pressureiosome ?: 0.0) as double\n        double psiMem = (cur?.pressurememorysome ?: 0.0) as double\n\n        long rdOps = 0L\n        long wrOps = 0L\n        long failedOps = 0L\n        if (cur?.blockstat instanceof Map) {\n            cur.blockstat.each { dev, bs ->\n                rdOps += ((bs?.rd_operations ?: 0) as long)\n                wrOps += ((bs?.wr_operations ?: 0) as long)\n                failedOps += ((bs?.failed_rd_operations ?: 0) as long) +\n                             ((bs?.failed_wr_operations ?: 0) as long) +\n                             ((bs?.failed_flush_operations ?: 0) as long)\n            }\n        }\n\n        // Snapshot count & age\n        int snapCount = 0\n        double oldestSnapDays = 0.0\n        double newestSnapDays = 0.0\n        def snaps = client.get(\"/nodes/${node}/qemu/${vmid}/snapshot\", true)\n        if (snaps instanceof List) {\n            def realSnaps = snaps.findAll { it.name && it.name != \"current\" && it.snaptime }\n            snapCount = realSnaps.size()\n            if (snapCount > 0) {\n                def agesDays = realSnaps.collect { Math.max(0.0, (nowEpoch - (it.snaptime as long)) / 86400.0) }\n                oldestSnapDays = agesDays.max()\n                newestSnapDays = agesDays.min()\n            }\n        }\n\n        // QEMU Guest Agent ping + guest filesystem usage\n        int agentReachable = -1\n        long guestFsTotal = 0L\n        long guestFsUsed = 0L\n        double guestFsPct = -1.0\n        if (statusCode == 1) {\n            def ping = client.get(\"/nodes/${node}/qemu/${vmid}/agent/ping\", true)\n            agentReachable = (ping != null) ? 1 : 0\n            if (agentReachable == 1) {\n                def fsInfo = client.get(\"/nodes/${node}/qemu/${vmid}/agent/get-fsinfo\", true)\n                def fsList = (fsInfo?.result instanceof List) ? fsInfo.result : (fsInfo instanceof List ? fsInfo : null)\n                if (fsList) {\n                    fsList.each { fs ->\n                        long tb = (fs?.\"total-bytes\" ?: 0) as long\n                        long ub = (fs?.\"used-bytes\" ?: 0) as long\n                        if (tb > 0) {\n                            guestFsTotal += tb\n                            guestFsUsed += ub\n                        }\n                    }\n                    if (guestFsTotal > 0) {\n                        guestFsPct = (guestFsUsed * 100.0) / guestFsTotal\n                    }\n                }\n            }\n        }\n\n        // Last backup per VM\n        double lastBackupAgeHours = -1.0\n        long lastBackupSize = latestBackupSize.containsKey(vmid) ? (latestBackupSize[vmid] as long) : 0L\n        if (latestBackupEpoch.containsKey(vmid)) {\n            lastBackupAgeHours = Math.max(0.0, (nowEpoch - (latestBackupEpoch[vmid] as long)) / 3600.0)\n        }\n\n        println \"${vmid}.statusCode=${statusCode}\"\n        println \"${vmid}.cpuUsagePercent=${String.format('%.2f', cpuPct)}\"\n        println \"${vmid}.cpusAllocated=${cpus}\"\n        println \"${vmid}.memAllocatedBytes=${maxMem}\"\n        println \"${vmid}.memUsedBytes=${usedMem}\"\n        println \"${vmid}.memUsagePercent=${String.format('%.2f', memPct)}\"\n        println \"${vmid}.memHostBytes=${memHost}\"\n        println \"${vmid}.diskReadBytesTotal=${diskRead}\"\n        println \"${vmid}.diskWriteBytesTotal=${diskWrite}\"\n        println \"${vmid}.diskReadOpsTotal=${rdOps}\"\n        println \"${vmid}.diskWriteOpsTotal=${wrOps}\"\n        println \"${vmid}.diskFailedOpsTotal=${failedOps}\"\n        println \"${vmid}.netInBytesTotal=${netIn}\"\n        println \"${vmid}.netOutBytesTotal=${netOut}\"\n        println \"${vmid}.uptimeSeconds=${uptime}\"\n        println \"${vmid}.snapshotCount=${snapCount}\"\n        println \"${vmid}.oldestSnapshotAgeDays=${String.format('%.2f', oldestSnapDays)}\"\n        println \"${vmid}.newestSnapshotAgeDays=${String.format('%.2f', newestSnapDays)}\"\n        println \"${vmid}.agentConfigured=${agentConfigured}\"\n        println \"${vmid}.agentReachable=${agentReachable}\"\n        println \"${vmid}.guestFsTotalBytes=${guestFsTotal}\"\n        println \"${vmid}.guestFsUsedBytes=${guestFsUsed}\"\n        println \"${vmid}.guestFsUsagePercent=${String.format('%.2f', guestFsPct)}\"\n        println \"${vmid}.pressureCpuSome=${String.format('%.2f', psiCpu)}\"\n        println \"${vmid}.pressureIoSome=${String.format('%.2f', psiIo)}\"\n        println \"${vmid}.pressureMemorySome=${String.format('%.2f', psiMem)}\"\n        println \"${vmid}.isLocked=${isLocked}\"\n        println \"${vmid}.haManaged=${haManaged}\"\n        println \"${vmid}.onBoot=${onBoot}\"\n        println \"${vmid}.protected=${isProtected}\"\n        println \"${vmid}.lastBackupAgeHours=${String.format('%.2f', lastBackupAgeHours)}\"\n        println \"${vmid}.lastBackupSizeBytes=${lastBackupSize}\"\n    }\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_QEMU_VMs Collect error: ${e.message}\")\n    return 1\n}\n"
+  },
+  "datapoints": [
+    {
+      "name": "statusCode",
+      "description": "VM power status (1=running, 0=stopped, 2=paused, 3=other)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.statusCode",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "cpuUsagePercent",
+      "description": "VM CPU usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.cpuUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 85 95"
+    },
+    {
+      "name": "cpusAllocated",
+      "description": "Allocated vCPUs",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.cpusAllocated",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memAllocatedBytes",
+      "description": "Allocated RAM (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.memAllocatedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memUsedBytes",
+      "description": "Used RAM (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.memUsedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "memUsagePercent",
+      "description": "VM RAM usage %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.memUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 90 97"
+    },
+    {
+      "name": "memHostBytes",
+      "description": "Host RAM consumed by QEMU process (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.memHostBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "diskReadBytesTotal",
+      "description": "Disk read bytes/sec",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskReadBytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "diskWriteBytesTotal",
+      "description": "Disk write bytes/sec",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskWriteBytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "diskReadOpsTotal",
+      "description": "Disk read IOPS",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskReadOpsTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "diskWriteOpsTotal",
+      "description": "Disk write IOPS",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskWriteOpsTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "diskFailedOpsTotal",
+      "description": "Failed disk I/O operations",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.diskFailedOpsTotal",
+      "useValue": "output",
+      "triggerInterval": 1,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 1"
+    },
+    {
+      "name": "netInBytesTotal",
+      "description": "Network inbound bytes/sec",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.netInBytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "netOutBytesTotal",
+      "description": "Network outbound bytes/sec",
+      "type": "derive",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.netOutBytesTotal",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "uptimeSeconds",
+      "description": "VM uptime (seconds)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.uptimeSeconds",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "snapshotCount",
+      "description": "Number of VM snapshots",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.snapshotCount",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 5 10"
+    },
+    {
+      "name": "oldestSnapshotAgeDays",
+      "description": "Age of oldest snapshot (days)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.oldestSnapshotAgeDays",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 7 30"
+    },
+    {
+      "name": "newestSnapshotAgeDays",
+      "description": "Age of newest snapshot (days)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.newestSnapshotAgeDays",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "agentConfigured",
+      "description": "QEMU Guest Agent enabled in VM config (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.agentConfigured",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "agentReachable",
+      "description": "QEMU Guest Agent reachable (1=yes, 0=no, -1=stopped)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.agentReachable",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "guestFsTotalBytes",
+      "description": "Guest filesystems total capacity via Guest Agent (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.guestFsTotalBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "guestFsUsedBytes",
+      "description": "Guest filesystems used capacity via Guest Agent (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.guestFsUsedBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "guestFsUsagePercent",
+      "description": "Guest filesystems usage % via Guest Agent (-1 if unavailable)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.guestFsUsagePercent",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 85 95"
+    },
+    {
+      "name": "pressureCpuSome",
+      "description": "PSI CPU pressure stall %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.pressureCpuSome",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 25 50"
+    },
+    {
+      "name": "pressureIoSome",
+      "description": "PSI I/O pressure stall %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.pressureIoSome",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 25 50"
+    },
+    {
+      "name": "pressureMemorySome",
+      "description": "PSI Memory pressure stall %",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.pressureMemorySome",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "0",
+      "max": "100",
+      "statusDisplayNames": [],
+      "threshold": ">= 25 50"
+    },
+    {
+      "name": "isLocked",
+      "description": "VM lock active (1=locked, 0=unlocked)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.isLocked",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "haManaged",
+      "description": "HA managed flag (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.haManaged",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "onBoot",
+      "description": "Start at boot flag (1=yes, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.onBoot",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "protected",
+      "description": "Protection flag (1=protected, 0=no)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.protected",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    },
+    {
+      "name": "lastBackupAgeHours",
+      "description": "Hours since last backup (-1 if none found)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 2,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.lastBackupAgeHours",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": [],
+      "threshold": ">= 26 50"
+    },
+    {
+      "name": "lastBackupSizeBytes",
+      "description": "Size of last backup archive (bytes)",
+      "type": "gauge",
+      "dataType": 7,
+      "maxDigits": 0,
+      "interpretMethod": "namevalue",
+      "interpretExpr": "##WILDVALUE##.lastBackupSizeBytes",
+      "useValue": "output",
+      "triggerInterval": 3,
+      "clearInterval": 1,
+      "noData": "Do not trigger an alert",
+      "min": "",
+      "max": "",
+      "statusDisplayNames": []
+    }
+  ],
+  "graphs": [
+    {
+      "name": "VMCPU",
+      "title": "VM CPU Usage",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "consolidationFn": "average",
+          "name": "cpuUsagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "color": "blue",
+          "legend": "CPU %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "VMMemory",
+      "title": "VM Memory Usage",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "memUsagePercent",
+          "consolidationFn": "average",
+          "name": "memUsagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "memUsagePercent",
+          "color": "blue",
+          "legend": "RAM %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "VMDiskIO",
+      "title": "VM Disk I/O",
+      "verticalLabel": "Bytes/sec",
+      "timeScale": "1day",
+      "displayPriority": 3,
+      "scale1024": true,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "diskReadBytesTotal",
+          "consolidationFn": "average",
+          "name": "diskReadBytesTotal"
+        },
+        {
+          "datapointName": "diskWriteBytesTotal",
+          "consolidationFn": "average",
+          "name": "diskWriteBytesTotal"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "diskReadBytesTotal",
+          "color": "blue",
+          "legend": "Read",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "diskWriteBytesTotal",
+          "color": "red",
+          "legend": "Write",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "VMIOPS",
+      "title": "VM Disk IOPS",
+      "verticalLabel": "IOPS",
+      "timeScale": "1day",
+      "displayPriority": 4,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "diskReadOpsTotal",
+          "consolidationFn": "average",
+          "name": "diskReadOpsTotal"
+        },
+        {
+          "datapointName": "diskWriteOpsTotal",
+          "consolidationFn": "average",
+          "name": "diskWriteOpsTotal"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "diskReadOpsTotal",
+          "color": "blue",
+          "legend": "Read IOPS",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "diskWriteOpsTotal",
+          "color": "red",
+          "legend": "Write IOPS",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "VMNetworkIO",
+      "title": "VM Network I/O",
+      "verticalLabel": "Bytes/sec",
+      "timeScale": "1day",
+      "displayPriority": 5,
+      "scale1024": true,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "netInBytesTotal",
+          "consolidationFn": "average",
+          "name": "netInBytesTotal"
+        },
+        {
+          "datapointName": "netOutBytesTotal",
+          "consolidationFn": "average",
+          "name": "netOutBytesTotal"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "netInBytesTotal",
+          "color": "blue",
+          "legend": "Inbound",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "netOutBytesTotal",
+          "color": "red",
+          "legend": "Outbound",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "VMGuestFS",
+      "title": "VM Guest Filesystem Usage",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 6,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "guestFsUsagePercent",
+          "consolidationFn": "average",
+          "name": "guestFsUsagePercent"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "guestFsUsagePercent",
+          "color": "blue",
+          "legend": "Guest FS %",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "VMPSI",
+      "title": "VM Pressure Stall (PSI)",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 7,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "pressureCpuSome",
+          "consolidationFn": "average",
+          "name": "pressureCpuSome"
+        },
+        {
+          "datapointName": "pressureIoSome",
+          "consolidationFn": "average",
+          "name": "pressureIoSome"
+        },
+        {
+          "datapointName": "pressureMemorySome",
+          "consolidationFn": "average",
+          "name": "pressureMemorySome"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "pressureCpuSome",
+          "color": "blue",
+          "legend": "CPU",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "pressureIoSome",
+          "color": "red",
+          "legend": "I/O",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "pressureMemorySome",
+          "color": "green",
+          "legend": "Memory",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "VMSnapshots",
+      "title": "VM Snapshots and Age",
+      "verticalLabel": "Count / Days",
+      "timeScale": "1day",
+      "displayPriority": 8,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "snapshotCount",
+          "consolidationFn": "average",
+          "name": "snapshotCount"
+        },
+        {
+          "datapointName": "oldestSnapshotAgeDays",
+          "consolidationFn": "average",
+          "name": "oldestSnapshotAgeDays"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "snapshotCount",
+          "color": "blue",
+          "legend": "Snapshots",
+          "isVirtual": false,
+          "type": "line"
+        },
+        {
+          "datapointName": "oldestSnapshotAgeDays",
+          "color": "red",
+          "legend": "Oldest Age (Days)",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    },
+    {
+      "name": "VMBackupAge",
+      "title": "VM Last Backup Age",
+      "verticalLabel": "Hours",
+      "timeScale": "1day",
+      "displayPriority": 9,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "lastBackupAgeHours",
+          "consolidationFn": "average",
+          "name": "lastBackupAgeHours"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "lastBackupAgeHours",
+          "color": "blue",
+          "legend": "Backup Age (h)",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ]
+    }
+  ],
+  "overviewGraphs": [
+    {
+      "name": "VMCPUOverview",
+      "title": "All VMs CPU Usage",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 1,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "consolidationFn": "average",
+          "name": "cpuUsagePercent",
+          "aggregateMethod": "sum"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "cpuUsagePercent",
+          "color": "blue",
+          "legend": "##INSTANCE##",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ],
+      "aggregated": false
+    },
+    {
+      "name": "VMMemoryOverview",
+      "title": "All VMs Memory Usage",
+      "verticalLabel": "Percent",
+      "timeScale": "1day",
+      "displayPriority": 2,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "memUsagePercent",
+          "consolidationFn": "average",
+          "name": "memUsagePercent",
+          "aggregateMethod": "sum"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "memUsagePercent",
+          "color": "blue",
+          "legend": "##INSTANCE##",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ],
+      "aggregated": false
+    },
+    {
+      "name": "VMSnapshotsOverview",
+      "title": "VM Snapshot Age Overview",
+      "verticalLabel": "Days",
+      "timeScale": "1day",
+      "displayPriority": 3,
+      "scale1024": false,
+      "rigid": false,
+      "datapoints": [
+        {
+          "datapointName": "oldestSnapshotAgeDays",
+          "consolidationFn": "average",
+          "name": "oldestSnapshotAgeDays",
+          "aggregateMethod": "sum"
+        }
+      ],
+      "lines": [
+        {
+          "datapointName": "oldestSnapshotAgeDays",
+          "color": "blue",
+          "legend": "##INSTANCE##",
+          "isVirtual": false,
+          "type": "line"
+        }
+      ],
+      "aggregated": false
+    }
+  ],
+  "activeDiscovery": {
+    "enabled": true,
+    "discoveryMethod": "ad_script",
+    "discoveryInterval": "15m",
+    "deleteInactiveInstances": true,
+    "autoDeleteInstances": true,
+    "disableDiscoveredInstances": false,
+    "groupMethod": "none",
+    "filters": [],
+    "showDeletedInstanceDays": 0,
+    "params": {
+      "type": "groovy",
+      "content": "import groovy.json.JsonSlurper\nimport javax.net.ssl.HostnameVerifier\nimport javax.net.ssl.HttpsURLConnection\nimport javax.net.ssl.SSLContext\nimport javax.net.ssl.TrustManager\nimport javax.net.ssl.X509TrustManager\nimport java.security.SecureRandom\nimport java.security.cert.X509Certificate\n\nclass PveClient {\n    String baseUrl\n    String authHeader\n    boolean sslIgnore\n    int timeoutMs\n    JsonSlurper slurper = new JsonSlurper()\n\n    PveClient(def hostProps) {\n        String host = hostProps.get(\"system.hostname\") ?: hostProps.get(\"system.ips\")?.split(\",\")?.getAt(0)?.trim()\n        String port = (hostProps.get(\"proxmox.port\") ?: \"8006\").toString().trim()\n        String tokenId = hostProps.get(\"proxmox.api.token.id\")?.toString()?.trim()\n        String tokenSecret = (hostProps.get(\"proxmox.api.token.pass\") ?: hostProps.get(\"proxmox.api.token.secret\"))?.toString()?.trim()\n        String ignoreFlag = (hostProps.get(\"proxmox.ssl.ignore\") ?: \"true\").toString().trim().toLowerCase()\n        String timeoutStr = (hostProps.get(\"proxmox.api.timeout\") ?: \"15000\").toString().trim()\n\n        if (!host) {\n            throw new IllegalStateException(\"Missing system.hostname / system.ips\")\n        }\n        if (!tokenId || !tokenSecret) {\n            throw new IllegalStateException(\"Missing proxmox.api.token.id or proxmox.api.token.pass / proxmox.api.token.secret\")\n        }\n\n        this.baseUrl = \"https://${host}:${port}/api2/json\"\n        this.authHeader = \"PVEAPIToken=${tokenId}=${tokenSecret}\"\n        this.sslIgnore = (ignoreFlag != \"false\" && ignoreFlag != \"0\" && ignoreFlag != \"no\")\n        this.timeoutMs = timeoutStr.isInteger() ? timeoutStr.toInteger() : 15000\n    }\n\n    private void configureSsl(HttpsURLConnection conn) {\n        if (!sslIgnore) return\n        TrustManager[] trustAll = [\n            new X509TrustManager() {\n                X509Certificate[] getAcceptedIssuers() { return null }\n                void checkClientTrusted(X509Certificate[] certs, String authType) {}\n                void checkServerTrusted(X509Certificate[] certs, String authType) {}\n            }\n        ] as TrustManager[]\n        SSLContext sc = SSLContext.getInstance(\"TLS\")\n        sc.init(null, trustAll, new SecureRandom())\n        conn.setSSLSocketFactory(sc.getSocketFactory())\n        conn.setHostnameVerifier({ hostname, session -> true } as HostnameVerifier)\n    }\n\n    def get(String path, boolean optional = false) {\n        String urlStr = path.startsWith(\"/\") ? \"${baseUrl}${path}\" : \"${baseUrl}/${path}\"\n        HttpsURLConnection conn = (HttpsURLConnection) new URL(urlStr).openConnection()\n        configureSsl(conn)\n        conn.setRequestMethod(\"GET\")\n        conn.setConnectTimeout(timeoutMs)\n        conn.setReadTimeout(timeoutMs)\n        conn.setRequestProperty(\"Authorization\", authHeader)\n        conn.setRequestProperty(\"Accept\", \"application/json\")\n\n        int code = conn.getResponseCode()\n        if (code >= 200 && code < 300) {\n            String body = conn.getInputStream().getText(\"UTF-8\")\n            def parsed = slurper.parseText(body)\n            return parsed?.data\n        } else {\n            String err = \"\"\n            try { err = conn.getErrorStream()?.getText(\"UTF-8\") ?: \"\" } catch (Exception ignored) {}\n            if (optional) {\n                return null\n            }\n            throw new RuntimeException(\"Proxmox API GET ${path} failed with HTTP ${code}: ${err}\")\n        }\n    }\n}\n\n// Proxmox_VE_QEMU_VMs_AD.groovy (Active Discovery)\ntry {\n    def client = new PveClient(hostProps)\n    String node = hostProps.get(\"auto.proxmox.node.name\")?.toString()?.trim() ?: hostProps.get(\"proxmox.node\")?.toString()?.trim()\n    if (!node) throw new IllegalStateException(\"proxmox.node.name is not set\")\n\n    def vms = client.get(\"/nodes/${node}/qemu\", false) ?: []\n    vms.each { vm ->\n        if ((vm.template ?: 0) as int == 1) return // skip templates\n        String vmid = vm.vmid.toString()\n        String vmName = (vm.name ?: \"vm-${vmid}\").toString().replaceAll(/[=#&\\r\\n]/, \"_\")\n        String tags = (vm.tags ?: \"\").toString().replaceAll(/[=#&\\r\\n]/, \"_\")\n        String alias = \"${vmid} - ${vmName}\"\n        println \"${vmid}##${alias}##Proxmox QEMU VM ${vmName}####auto.vmid=${vmid}&auto.vm.name=${vmName}&auto.vm.tags=${tags}\"\n    }\n    return 0\n} catch (Exception e) {\n    System.err.println(\"Proxmox_VE_QEMU_VMs AD error: ${e.message}\")\n    return 1\n}\n"
+    }
+  }
+}
