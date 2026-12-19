@@ -83,13 +83,3 @@ Add your Proxmox node (or Cluster VIP/hostname) as a device in LogicMonitor and 
 | **Tasks & Backups** | `tasksFailedLast24h` | `>= 1` | `>= 3` |
 | **Tasks & Backups** | `backupTasksFailedLast24h` | — | `>= 1` |
 | **Tasks & Backups** | `lastBackupAgeHours` | `>= 26` | `>= 50` |
-
----
-
-## Development / Rebuilding Modules
-
-All Groovy source scripts live in [`src/`](src/). To regenerate the LogicMonitor JSON files in [`modules/`](modules/):
-
-```bash
-python build_modules.py
-```
